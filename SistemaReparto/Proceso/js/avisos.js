@@ -90,8 +90,21 @@ function detectarServiciosNuevos(jsonData, cambioDeOrden) {
   });
   if (tocados) rpGuardarAvisos(avisosC);
   pintarBadgeAvisos();
+  // Cancelados por el cliente (x = 1): la parada se cerró y el paquete vuelve al depósito. Se avisa una vez
+  // por servicio; los que ya estaban cancelados al ver la orden por primera vez no suenan (igual quedan anotados).
+  const keyX = "rp_cancelados_" + jsonData.NOrden;
+  const cancelados = servicios.filter((s) => Number(s.x) === 1).map((s) => String(s.c));
+  let canceladosConocidos = null;
+  try { canceladosConocidos = JSON.parse(localStorage.getItem(keyX) || "null"); } catch (e) {}
+  try { localStorage.setItem(keyX, JSON.stringify(cancelados)); } catch (e) {}
+
   // Primera vez que se ve esta orden (o recién cambió: eso ya lo avisa avisarCambioDeOrden): solo se guarda.
   if (!Array.isArray(conocidos) || cambioDeOrden) return;
+
+  const nuevosCancelados = cancelados.filter((c) => (canceladosConocidos || []).indexOf(c) === -1);
+  if (nuevosCancelados.length) {
+    avisarCanceladosPorCliente(servicios.filter((s) => nuevosCancelados.indexOf(String(s.c)) !== -1));
+  }
 
   const nuevos = servicios.filter((s) => conocidos.indexOf(String(s.c)) === -1);
   // Sacados del recorrido: ya no están en la orden (uno entregado sigue, cerrado; ver Datos).
@@ -167,6 +180,40 @@ function avisarServiciosSacados(sacados) {
       title: sacados.length === 1 ? "Te sacaron un servicio" : `Te sacaron ${sacados.length} servicios`,
       html: "<b>" + sacados.map(esc).join(", ") + "</b> ya no " + (sacados.length === 1 ? "está" : "están") +
         " en tu recorrido.<br><small>Si lo tenés arriba, devolvelo al depósito.</small>",
+      confirmButtonText: "Entendido",
+    }).then(function () {
+      rpGuardarAvisos(rpLeerAvisos().map((a) => Object.assign(a, { leido: true })));
+    });
+  }
+  if (!$("#card-envio").is(":visible") && typeof paneles === "function") paneles(null, false);
+}
+
+// El cliente canceló un envío que el chofer tiene arriba: no se entrega, vuelve al depósito. La parada ya
+// está cerrada (no aparece como tarjeta); queda en la campanita con la hora, con sonido y cartel.
+function avisarCanceladosPorCliente(lista) {
+  const ahora = new Date().toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit", hour12: false });
+  const esc = (t) => $("<div>").text(t == null ? "" : String(t)).html();
+  const avisos = rpLeerAvisos();
+  lista.forEach(function (s) {
+    avisos.unshift({
+      ts: Date.now(), hora: ahora, leido: false, c: String(s.c), cancelado: true,
+      titulo: "Cancelado por el cliente: " + s.c,
+      detalle: "No lo entregues: devolvelo al depósito. " + (s.n || "") + (s.d ? " · " + s.d : ""),
+    });
+  });
+  rpGuardarAvisos(avisos);
+
+  sonidoAviso();
+  try { if (navigator.vibrate) navigator.vibrate([400, 150, 400, 150, 400]); } catch (e) {}
+  if (window.Swal && !Swal.isVisible()) {
+    const items = lista.map(function (s) {
+      return "<li><b>" + esc(s.c) + "</b><br><small>" + esc(s.n) + (s.d ? " · " + esc(s.d) : "") + "</small></li>";
+    }).join("");
+    Swal.fire({
+      icon: "warning",
+      title: lista.length === 1 ? "El cliente canceló un envío" : `El cliente canceló ${lista.length} envíos`,
+      html: "<ul style='text-align:left;margin:6px 0;padding-left:18px'>" + items + "</ul>" +
+        "<b>No lo entregues: devolvelo al depósito.</b><br><small>Cancelado a las " + esc(ahora) + ".</small>",
       confirmButtonText: "Entendido",
     }).then(function () {
       rpGuardarAvisos(rpLeerAvisos().map((a) => Object.assign(a, { leido: true })));
