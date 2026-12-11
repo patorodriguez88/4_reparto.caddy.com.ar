@@ -301,13 +301,14 @@ if (isset($_POST['Datos'])) {
     // abiertos Y cerrados: así uno entregado sigue en la lista y solo "desaparece" el que sacaron del
     // recorrido (cambiarRecorrido le cambia Recorrido y NumerodeOrden a la hoja de ruta). Filtro por
     // orden, que tiene índice. c = código, r = 1 entrega / 0 retiro, n = cliente, d = dirección,
-    // a = 1 abierto.
+    // a = 1 abierto, x = 1 cancelado por el cliente (la API cerró la parada: vuelve al depósito; la app avisa).
     $servicios = [];
     $sqlServ = $mysqli->query(
       "SELECT TransClientes.CodigoSeguimiento AS c, TransClientes.Retirado AS r,
               IF(TransClientes.Retirado = 0, TransClientes.RazonSocial, TransClientes.ClienteDestino) AS n,
               IF(TransClientes.Retirado = 0, TransClientes.DomicilioOrigen, TransClientes.DomicilioDestino) AS d,
-              HojaDeRuta.Estado = 'Abierto' AS a
+              HojaDeRuta.Estado = 'Abierto' AS a,
+              TransClientes.Estado = 'Cancelado por el cliente' AS x
        FROM HojaDeRuta
        INNER JOIN TransClientes ON TransClientes.id = HojaDeRuta.idTransClientes
        WHERE HojaDeRuta.Recorrido = '{$Recorrido}'
@@ -316,7 +317,7 @@ if (isset($_POST['Datos'])) {
          AND TransClientes.Eliminado = 0"
     );
     while ($sqlServ && $s = $sqlServ->fetch_assoc()) {
-      $servicios[] = ['c' => (string) $s['c'], 'r' => (int) $s['r'], 'n' => (string) $s['n'], 'd' => (string) $s['d'], 'a' => (int) $s['a']];
+      $servicios[] = ['c' => (string) $s['c'], 'r' => (int) $s['r'], 'n' => (string) $s['n'], 'd' => (string) $s['d'], 'a' => (int) $s['a'], 'x' => (int) $s['x']];
     }
 
     $paradasPendientes = (int) $TotalNoEntregados['Cantidad'];
@@ -600,6 +601,18 @@ if (isset($_POST['Datos'])) {
 //   ]);
 // }
 
+// El cliente lo canceló con el paquete en la calle (API /anular): la parada ya está cerrada y vuelve al
+// depósito. Si el chofer tenía la tarjeta abierta, no se puede entregar ni cargar como no entregado.
+function bloquearSiCanceladoPorCliente(mysqli $mysqli, string $cs): void
+{
+  $csEsc = $mysqli->real_escape_string($cs);
+  $r = $mysqli->query("SELECT 1 FROM TransClientes WHERE CodigoSeguimiento = '{$csEsc}' AND Eliminado = 0
+                       AND Estado = 'Cancelado por el cliente' LIMIT 1");
+  if ($r && $r->fetch_row()) {
+    responder(['success' => 0, 'cancelado' => 1, 'error' => 'El cliente canceló este envío: no lo entregues, devolvelo al depósito.']);
+  }
+}
+
 if (isset($_POST['ConfirmoEntrega'])) {
   ini_set('display_errors', 1);
   ini_set('display_startup_errors', 1);
@@ -623,6 +636,7 @@ if (isset($_POST['ConfirmoEntrega'])) {
   $nomEsc    = $mysqli->real_escape_string($nombre2);
   $obsEsc    = $mysqli->real_escape_string($Observaciones);
   $csEsc     = $mysqli->real_escape_string($CodigoSeguimiento);
+  bloquearSiCanceladoPorCliente($mysqli, $CodigoSeguimiento);
 
   $Etiquetas = (isset($_POST['Etiquetas']) && is_array($_POST['Etiquetas'])) ? $_POST['Etiquetas'] : [];
 
@@ -1078,6 +1092,7 @@ if (isset($_POST['ConfirmoNoEntrega'])) {
   if ($CodigoSeguimiento === '') {
     responder(['success' => 0, 'error' => 'Falta Cs (CodigoSeguimiento)']);
   }
+  bloquearSiCanceladoPorCliente($mysqli, (string) $CodigoSeguimiento);
 
   $Observaciones = trim($razones . ' ' . $Obs);
   $status = '1st_visit_fail';
