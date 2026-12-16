@@ -14,9 +14,9 @@
 //     recorrido (antes de arrancar / paneles). Acá el retiro en el cliente
 //     (pickup_scanned) NO alcanza -es un evento distinto y anterior en el
 //     tiempo, no prueba que el bulto esté en el depósito listo para ESTE
-//     recorrido-. Solo cuenta el escaneo real de depósito (warehouse_validated)
-//     o que MercadoLibre ya haya confirmado el envío por su propia API
-//     (ml_confirmado, ver el docblock de la función).
+//     recorrido-. Solo cuenta el escaneo real de depósito (warehouse_validated).
+//     Desde el 16/12/2026 tampoco alcanza la confirmación de MercadoLibre
+//     (ml_confirmado / pickup_scanned de MercadoLibre): MELI también se escanea.
 //
 // Override por recorrido: Logistica.OmitirControlEscaneo = 1. Se prende a mano
 // (o desde el sistema viejo) cuando falla un escáner en la calle. Cada bypass
@@ -81,13 +81,9 @@ function escaneoOk(mysqli $mysqli, string $cs): bool
  * NO cuenta el PADRE de la colecta (idClienteDestino = 18587): ese se retira en
  * el cliente durante el recorrido, no antes de salir.
  *
- * Un bulto está "escaneado" si:
- *   - tiene warehouse_validated (escaneo real en el depósito, via warehouse.php), o
- *   - MercadoLibre YA confirmó el envío por su propia API/webhook
- *     (ColectaScans.expected.servicios_detalle[].ml_confirmado=1, ver
- *     mlConfirmacionServicio() en colecta_scan.php). Esa es una fuente externa
- *     e independiente de que el bulto salió de lo de MELI, asi que ahorra el
- *     reescaneo en deposito PARA ESE BULTO puntual.
+ * Un bulto está "escaneado" si tiene warehouse_validated de esta salida (escaneo real en el
+ * depósito, via warehouse.php). Hasta el 16/12/2026 también alcanzaba que MercadoLibre lo hubiera
+ * confirmado (ml_confirmado); ya no: esa marca no prueba que esté en ESTA camioneta (3WIN8CT43).
  *
  * El escaneo de RETIRO EN EL CLIENTE hecho por nuestro propio chofer
  * (Seguimiento.status='pickup_scanned', sea colecta de MercadoLibre o de
@@ -252,7 +248,6 @@ function estadoEscaneoRecorrido(mysqli $mysqli, string $recorrido, bool $exigirS
 
     $salida = (bool)$arrancadas;
     $candidatos = [];
-    $idsColecta = [];
     foreach ($filas as $row) {
         $base = strtoupper((string)$row['CodigoSeguimiento']);
         $ord = (string)$row['NumerodeOrden'];
@@ -265,33 +260,12 @@ function estadoEscaneoRecorrido(mysqli $mysqli, string $recorrido, bool $exigirS
         $bultos = (int)($row['Cantidad'] ?? 1);
         if ($bultos < 1) $bultos = 1;
         $candidatos[$idTr] = ['id' => $idTr, 'idColecta' => $idCol, 'bultos' => $bultos, 'escaneado' => $escaneado];
-        if ($idCol > 0) $idsColecta[$idCol] = true;
     }
     if (!$candidatos) return ['candidatos' => [], 'salida' => $salida];
 
-    // ml_confirmado por idTransCliente, leyendo el JSON de cada Colecta
-    // involucrada una sola vez (no por bulto).
-    $mlConfirmado = [];
-    if ($idsColecta) {
-        $in = implode(',', array_map('intval', array_keys($idsColecta)));
-        $rc = $mysqli->query("SELECT ColectaScans FROM Colecta WHERE id IN ({$in})");
-        while ($rc && $c = $rc->fetch_assoc()) {
-            $payload = json_decode((string)($c['ColectaScans'] ?? ''), true);
-            $det = $payload['expected']['servicios_detalle'] ?? null;
-            if (!is_array($det)) continue;
-            foreach ($det as $sd) {
-                $idTr = (int)($sd['idTransCliente'] ?? 0);
-                if ($idTr > 0 && !empty($sd['ml_confirmado'])) {
-                    $mlConfirmado[$idTr] = true;
-                }
-            }
-        }
-    }
-
-    foreach ($mlConfirmado as $idTr => $_) {
-        unset($candidatos[$idTr]); // MELI ya lo confirmo -> no hace falta reescanear, no queda oculto
-    }
-
+    // Lo confirmado por MercadoLibre (ColectaScans ... ml_confirmado) ya NO se saltea (16/12/2026): esa
+    // marca dice que el paquete salió de lo del vendedor, no que esté arriba de ESTA camioneta. Con ella el
+    // envío 3WIN8CT43 (15/12) figuraba cargado en un recorrido cuyo chofer no lo tenía.
     return ['candidatos' => $candidatos, 'salida' => $salida];
 }
 
