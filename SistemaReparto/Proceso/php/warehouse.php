@@ -27,7 +27,8 @@ if (isset($_POST['GetLista'])) {
     //     recorrido 1464: 2 de 19).
     // Por cada bulto se calcula 'escaneo_via' mirando Seguimiento:
     //   'MANUAL' -> ya tiene warehouse_validated (escaneo real en depósito)
-    //   'ML'     -> pickup_scanned confirmado por MercadoLibre (handshake)
+    //   'ML'     -> pickup_scanned confirmado por MercadoLibre (handshake): solo informativo desde
+    //               el 16/12/2026, como RETIRO (hay que escanearlo igual, ver abajo)
     //   'RETIRO' -> pickup_scanned de NUESTRO chofer en el cliente, pero
     //               SIN warehouse_validated todavía - NO alcanza para el
     //               gate de salida (ver bultosSinEscaneoWarehouse() en
@@ -98,17 +99,20 @@ if (isset($_POST['GetLista'])) {
         // En Flex el nº de envío de ML suele venir en CodigoProveedor
         // (shipments_id = 0). Sin esto, el bulto de colecta no matchea cuando
         // el operador escanea el QR de MercadoLibre en WePoint.
-        if ($meliId === '' && (int)$r['es_colecta'] === 1) {
-            $cp = trim((string)($r['CodigoProveedor'] ?? ''));
-            if ($cp !== '' && $cp !== '0') $meliId = $cp;
+        // Fuera de colecta también, si el número tiene forma de envío de ML (4 y 10+ dígitos): si no, el QR
+        // de MELI no se reconocía en esos envíos (3 de 762 en un mes) y ahora hay que escanearlos todos.
+        $cp = trim((string)($r['CodigoProveedor'] ?? ''));
+        if ($meliId === '' && $cp !== '' && $cp !== '0' && ((int)$r['es_colecta'] === 1 || preg_match('/^4\d{10,}$/', $cp))) {
+            $meliId = $cp;
         }
 
         $via = (string)($r['escaneo_via'] ?? '');
-        // Solo MANUAL (warehouse_validated real) y ML (confirmación externa
-        // de MercadoLibre) satisfacen el gate de salida - RETIRO (nuestro
-        // propio chofer lo retiró del cliente, pero todavía no hay escaneo
-        // de depósito) es a propósito NO suficiente, ver comentario arriba.
-        $yaEscaneado = ($via === 'MANUAL' || $via === 'ML') ? 1 : 0;
+        // Solo MANUAL (warehouse_validated real de esta salida) satisface el gate. ML y RETIRO quedan
+        // como información: desde el 16/12/2026 los paquetes de MELI también se escanean en Caddy (con
+        // el QR de MELI o la etiqueta Caddy). Antes la marca pickup_scanned de MercadoLibre los daba por
+        // cargados: el 15/12 el envío 3WIN8CT43 salió con un chofer que no lo tenía, porque MELI lo había
+        // marcado en la colecta de otro.
+        $yaEscaneado = $via === 'MANUAL' ? 1 : 0;
 
         // Número de pedido del cliente (CodigoProveedor): IGALFER, Ferniplast, etc. imprimen su
         // propia etiqueta con ese número (y _N por bulto) en vez del código de Caddy.
