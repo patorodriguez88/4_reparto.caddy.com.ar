@@ -530,6 +530,48 @@ function confirmarCarga() {
     });
   });
 }
+// Escaneos hechos en este celular y todavía no confirmados (18/12/2026). Viven solo acá hasta "Confirmar
+// carga": si operaciones agregaba o sacaba un paquete del recorrido, el hash cambiaba, cargarLista()
+// limpiaba todo y el chofer tenía que volver a escanear el recorrido entero. Ahora se guardan antes de
+// limpiar y se vuelven a aplicar sobre la lista nueva (solo para los bultos que siguen en el recorrido).
+function leerEscaneosLocales(callback) {
+  const snap = { okCodes: {}, scanned: [], basesDone: {}, orden: null, recorrido: null };
+  let t;
+  try {
+    t = db.transaction(["expected", "scanned", "bases_done", "meta"], "readonly");
+  } catch (e) {
+    return callback(snap);
+  }
+  t.objectStore("expected").openCursor().onsuccess = function (e) {
+    const c = e.target.result;
+    if (!c) return;
+    // solo lo escaneado acá: lo que el servidor ya tiene (ya_escaneado) vuelve igual con la lista nueva
+    if (c.value.estado === "ok" && Number(c.value.ya_escaneado) !== 1) snap.okCodes[c.value.code] = 1;
+    c.continue();
+  };
+  t.objectStore("scanned").openCursor().onsuccess = function (e) {
+    const c = e.target.result;
+    if (!c) return;
+    snap.scanned.push(c.value);
+    c.continue();
+  };
+  t.objectStore("bases_done").openCursor().onsuccess = function (e) {
+    const c = e.target.result;
+    if (!c) return;
+    snap.basesDone[c.value.base] = c.value;
+    c.continue();
+  };
+  const meta = t.objectStore("meta");
+  meta.get("orden").onsuccess = function (e) {
+    snap.orden = e.target.result ? String(e.target.result.value || "") : null;
+  };
+  meta.get("recorrido").onsuccess = function (e) {
+    snap.recorrido = e.target.result ? String(e.target.result.value || "") : null;
+  };
+  t.oncomplete = () => callback(snap);
+  t.onerror = () => callback({ okCodes: {}, scanned: [], basesDone: {}, orden: null, recorrido: null });
+}
+
 function limpiarDB(callback, onError) {
   const t1 = db.transaction(["expected", "scanned", "bases_done"], "readwrite");
   t1.objectStore("expected").clear();
@@ -612,11 +654,23 @@ function cargarLista() {
       $("#wh-recorrido").text(res.recorrido);
       window.cargaConfirmada = Number(res.carga_confirmada) === 1;
 
+      leerEscaneosLocales((snap) => {
+      // Se conservan los escaneos locales solo si es la MISMA salida (mismo recorrido y orden): una orden
+      // nueva del mismo recorrido arranca de cero, como siempre.
+      const mismaSalida =
+        snap.recorrido !== null &&
+        String(snap.recorrido) === String(res.recorrido) &&
+        String(snap.orden || "") === String(res.orden || "");
+      const okPrevios = mismaSalida ? snap.okCodes : {};
+      let restaurados = 0;
       limpiarDB(() => {
         // ✅ UNA sola transacción para todo
-        const t = db.transaction(["expected", "meta"], "readwrite");
+        const t = db.transaction(["expected", "meta", "scanned", "bases_done"], "readwrite");
         const expected = t.objectStore("expected");
         const meta = t.objectStore("meta");
+        const scannedStore = t.objectStore("scanned");
+        const basesDoneStore = t.objectStore("bases_done");
+        const codigosNuevos = {}; // code -> {base, ok}
 
         let totalEntregas = 0;
 
@@ -635,7 +689,9 @@ function cargarLista() {
           // los ve pero no los tiene que volver a pasar por el lector. El
           // resto arranca "pendiente" y hay que escanearlo en WePoint.
           const yaEscaneado = Number(item.ya_escaneado) === 1;
-          const estadoInicial = yaEscaneado ? "ok" : "pendiente";
+          const estadoBase = yaEscaneado ? "ok" : "pendiente";
+          // escaneado acá antes del cambio en el recorrido -> sigue escaneado
+          const estadoDe = (code) => (estadoBase === "pendiente" && okPrevios[code] ? "ok" : estadoBase);
           const escaneoVia = String(item.escaneo_via ?? "");
           const esColecta = Number(item.es_colecta) === 1 ? 1 : 0;
           const esBolsin = Number(item.es_bolsin) === 1 ? 1 : 0; // bolsín de facturas (BOL-0001)
@@ -643,10 +699,13 @@ function cargarLista() {
 
           // 1) Normal (por CodigoSeguimiento)
           if (bultos === 1) {
+            const est1 = estadoDe(codigoSeguimiento);
+            if (est1 === "ok" && estadoBase === "pendiente") restaurados++;
+            codigosNuevos[codigoSeguimiento] = { base: codigoSeguimiento, ok: est1 === "ok", retirado: retirado };
             expected.put({
               code: codigoSeguimiento,
               base: codigoSeguimiento,
-              estado: estadoInicial,
+              estado: est1,
               retirado: retirado,
               codigoSeguimiento: codigoSeguimiento,
               meli_id: meliId,
@@ -658,10 +717,14 @@ function cargarLista() {
             });
           } else {
             for (let i = 1; i <= bultos; i++) {
+              const codeN = `${codigoSeguimiento}_${i}`;
+              const estN = estadoDe(codeN);
+              if (estN === "ok" && estadoBase === "pendiente") restaurados++;
+              codigosNuevos[codeN] = { base: codigoSeguimiento, ok: estN === "ok", retirado: retirado };
               expected.put({
-                code: `${codigoSeguimiento}_${i}`,
+                code: codeN,
                 base: codigoSeguimiento,
-                estado: estadoInicial,
+                estado: estN,
                 retirado: retirado,
                 codigoSeguimiento: codigoSeguimiento,
                 meli_id: null,
@@ -676,6 +739,24 @@ function cargarLista() {
           if (retirado === 1) totalEntregas += bultos;
         });
 
+        // Escaneos locales de bultos que siguen en el recorrido: vuelven a "scanned" y, si el envío
+        // quedó completo, a "bases_done" (es lo que se manda al confirmar la carga).
+        if (mismaSalida) {
+          snap.scanned.forEach((ev) => {
+            if (ev && ev.code && codigosNuevos[ev.code]) scannedStore.put(ev);
+          });
+          const porBase = {};
+          Object.keys(codigosNuevos).forEach((code) => {
+            const c = codigosNuevos[code];
+            if (Number(c.retirado) !== 1) return;
+            if (!porBase[c.base]) porBase[c.base] = true;
+            if (!c.ok) porBase[c.base] = false;
+          });
+          Object.keys(snap.basesDone).forEach((base) => {
+            if (porBase[base] === true) basesDoneStore.put(snap.basesDone[base]);
+          });
+        }
+
         meta.put({ key: "recorrido", value: res.recorrido });
         meta.put({ key: "orden", value: res.orden ? String(res.orden) : "" });
         meta.put({ key: "total", value: totalEntregas });
@@ -687,7 +768,13 @@ function cargarLista() {
           cargarRecorridoLocal();
           actualizarHUD(1);
           safeRenderScanned();
-          saToast("success", `Lista cargada: ${totalEntregas} entregas`, 1200);
+          saToast(
+            "success",
+            restaurados > 0
+              ? `Recorrido actualizado: se mantuvieron ${restaurados} bultos ya escaneados`
+              : `Lista cargada: ${totalEntregas} entregas`,
+            restaurados > 0 ? 2500 : 1200
+          );
         };
 
         t.onerror = function () {
@@ -701,6 +788,7 @@ function cargarLista() {
         terminarCargarLista();
         bloquearScanPorActualizacion(false);
         saToast("error", "Error limpiando datos locales", 1600);
+      });
       });
     },
     error: function (xhr) {
